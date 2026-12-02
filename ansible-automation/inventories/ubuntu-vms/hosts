@@ -1,0 +1,10 @@
+[ubuntu_vms]
+
+#jellyfin-ubuntu26
+10.47.6.69
+
+#nginxrp-ubuntu26
+10.47.6.72
+
+#go-dev-ubuntu26
+10.47.6.160

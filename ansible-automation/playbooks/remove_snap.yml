@@ -1,0 +1,51 @@
+---
+# remove-snapd.yml - remove snapd from Ubuntu VMs and apt-mark hold it
+#
+#   ansible-playbook -i inventories/ remove-snapd.yml -u user                  # every host in the inventory
+#   ansible-playbook -i inventories/ remove-snapd.yml -u user -e target=k8s-nodes
+#   ansible-playbook -i inventories/ remove-snapd.yml -u user -l 10.47.6.141   # test on one VM first
+- name: Remove snapd from Ubuntu VMs
+  hosts: "{{ target | default('all') }}"
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Remove any installed snaps (several passes, so base snaps go last)
+      ansible.builtin.shell: |
+        command -v snap >/dev/null || exit 0
+        for pass in 1 2 3 4 5; do
+          for s in $(snap list 2>/dev/null | awk 'NR>1 {print $1}'); do
+            snap remove --purge "$s" || true
+          done
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Purge snapd and the GNOME snap plugin
+      ansible.builtin.apt:
+        name:
+          - snapd
+          - gnome-software-plugin-snap
+        state: absent
+        purge: true
+        autoremove: true
+        lock_timeout: 300
+
+    - name: Remove the snapd cache
+      ansible.builtin.file:
+        path: /var/cache/snapd
+        state: absent
+
+    - name: Remove leftover ~/snap directories
+      ansible.builtin.shell: |
+        shopt -s nullglob
+        rm -rf /home/*/snap /root/snap
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Hold snapd so apt never reinstalls it
+      ansible.builtin.command: apt-mark hold snapd
+      register: hold
+      changed_when: "'already' not in hold.stdout"

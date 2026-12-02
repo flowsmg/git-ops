@@ -1,0 +1,90 @@
+---
+# Install Docker on Ubuntu from Docker repo
+
+- name: Install Docker Engine (official repo)
+  hosts: all
+  become: false
+  tasks:
+    - name: Remove conflicting packages
+      become: true
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose
+          - docker-compose-v2
+          - docker-doc
+          - docker-buildx
+          - podman-docker
+          - containerd
+          - runc
+        state: absent
+
+    - name: apt update and install prerequisites
+      become: true
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+        update_cache: true
+
+    - name: Create keyrings directory
+      become: true
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Docker GPG key
+      become: true
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "a+r"
+
+    - name: Get dpkg architecture
+      ansible.builtin.command: dpkg --print-architecture
+      register: dpkg_arch
+      changed_when: false
+
+    - name: Add Docker apt source
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/docker.sources
+        mode: "0644"
+        content: |
+          Types: deb
+          URIs: https://download.docker.com/linux/ubuntu
+          Suites: {{ ansible_facts['distribution_release'] }}
+          Components: stable
+          Architectures: {{ dpkg_arch.stdout }}
+          Signed-By: /etc/apt/keyrings/docker.asc
+
+    - name: apt update and install Docker
+      become: true
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        update_cache: true
+
+    - name: Add the sudo user to the docker group
+      become: true
+      ansible.builtin.user:
+        name: "{{ ansible_facts['user_id'] }}"
+        groups: docker
+        append: true
+
+    - name: Reconnect so the new group membership applies
+      ansible.builtin.meta: reset_connection
+
+    - name: Run docker as the sudo user (no sudo)
+      ansible.builtin.command: docker version --format 'client {{ '{{' }}.Client.Version{{ '}}' }} / server {{ '{{' }}.Server.Version{{ '}}' }}'
+      register: docker_check
+      changed_when: false
+
+    - name: Show docker version
+      ansible.builtin.debug:
+        msg: "{{ ansible_facts['user_id'] }}: {{ docker_check.stdout }}"

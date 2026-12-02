@@ -1,0 +1,311 @@
+---
+# gitlab-vms.yml - deploy the GitLab VM (Ubuntu Server ISO autoinstall) and the
+# runner VM (cloud image) on the PowerEdge. You install docker/GitLab yourself.
+#
+# Run from your laptop. Always target the hypervisor by IP (note the trailing comma),
+# never the VM inventory:
+#   ansible-playbook -i 10.47.6.130, -u user gitlab-vms.yml
+#   ansible-playbook -i 10.47.6.130, -u user gitlab-vms.yml --tags destroy   # delete both VMs + disks
+- name: Deploy the GitLab and runner VMs
+  hosts: all
+  gather_facts: false
+  environment:
+    LIBVIRT_DEFAULT_URI: "{{ libvirt_uri }}"
+
+  vars:
+    hypervisor_ip: "10.47.6.130"
+    libvirt_uri: qemu:///system
+    libvirt_network: default
+    base_dir: /srv/share/libvirt
+    seed_dir: "{{ base_dir }}/cloud-init"
+    iso_path: /home/user/isos/ubuntu-26.04.1-live-server-amd64.iso      
+    base_url: https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img
+    base_image: "{{ base_dir }}/images/resolute-server-cloudimg-amd64.img" 
+    cloud_os_variant:  "detect=on,require=off"
+
+    admin_user: user
+    admin_pass_hash: "$6$H8Vfiv7QCYKXRd4K$2enL3hVzHDUYj1ZVCeHxiRrAvvspZe4941kU00sZo02ylCJJ/5Gkf0SkGhB67.hY1S.6SeZQ.wXofvFalb5y9."                                   
+    ssh_pubkey_file: "{{ lookup('env', 'HOME') }}/.ssh/id_ed25519.pub"  
+
+    lan_net: "10.47.6"
+    lan_prefix: 24
+    lan_gateway: "10.47.6.1"
+    dns_servers: ["10.47.6.1"]
+
+    # method: iso = Ubuntu Server ISO autoinstall, cloud = cloud image.
+    # ram in MiB, disk in GiB (thin-provisioned qcow2).
+    vms:
+      - { name: gitlab,        id: 150, vcpu: 6, ram: 8192, disk: 100, method: iso }
+      - { name: gitlab-runner, id: 151, vcpu: 4, ram: 6144, disk: 60,  method: cloud }
+
+  tasks:
+    # ---------------------------------------------------------------- create
+    - name: Check the SSH public key exists (on the laptop)
+      ansible.builtin.stat:
+        path: "{{ ssh_pubkey_file }}"
+      register: pubkey
+      delegate_to: localhost
+
+    - name: Check the Ubuntu Server ISO exists (on the hypervisor)
+      ansible.builtin.stat:
+        path: "{{ iso_path }}"
+      register: iso
+
+    - name: Stop if the key or ISO is missing
+      ansible.builtin.assert:
+        that:
+          - pubkey.stat.exists
+          - iso.stat.exists
+        fail_msg: "Missing {{ ssh_pubkey_file }} (laptop) or {{ iso_path }} (hypervisor)."
+
+    - name: Check required tools are installed
+      ansible.builtin.command: "which {{ item }}"
+      loop: [virsh, virt-install, qemu-img, cloud-localds]
+      changed_when: false
+
+    - name: Create directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ base_dir }}/images"
+        - "{{ seed_dir }}"
+
+    - name: Download the Ubuntu cloud image for the runner (skipped if present)
+      ansible.builtin.get_url:
+        url: "{{ base_url }}"
+        dest: "{{ base_image }}"
+        mode: "0644"
+
+    # ---- config files
+    - name: Render meta-data (both VMs)
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ item.name }}-meta-data"
+        mode: "0644"
+        content: |
+          instance-id: {{ item.name }}
+          local-hostname: {{ item.name }}
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Render autoinstall user-data (ISO VMs)
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ item.name }}-user-data"
+        mode: "0600"
+        content: |
+          #cloud-config
+          autoinstall:
+            version: 1
+            locale: en_US.UTF-8
+            keyboard:
+              layout: us
+            identity:
+              hostname: {{ item.name }}
+              username: {{ admin_user }}
+              password: "{{ admin_pass_hash }}"
+            ssh:
+              install-server: true
+              allow-pw: true
+              authorized-keys:
+                - {{ lookup('file', ssh_pubkey_file) | trim }}
+            network:
+              version: 2
+              ethernets:
+                nic0:
+                  match:
+                    macaddress: "52:54:00:6b:00:{{ '%02x' % item.id }}"
+                  set-name: eth0
+                  addresses:
+                    - "{{ lan_net }}.{{ item.id }}/{{ lan_prefix }}"
+                  routes:
+                    - to: default
+                      via: "{{ lan_gateway }}"
+                  nameservers:
+                    addresses: {{ dns_servers | to_json }}
+            storage:
+              layout:
+                name: direct
+            packages:
+              - qemu-guest-agent
+            late-commands:
+              - echo '{{ admin_user }} ALL=(ALL) NOPASSWD:ALL' > /target/etc/sudoers.d/90-{{ admin_user }}
+              - chmod 440 /target/etc/sudoers.d/90-{{ admin_user }}
+              - curtin in-target --target=/target -- sh -c 'mkdir -p /etc/default/grub.d; echo GRUB_CMDLINE_LINUX=\"console=tty0 console=ttyS0,115200n8\" > /etc/default/grub.d/99-serial.cfg; update-grub; systemctl enable serial-getty@ttyS0.service; true'
+            shutdown: poweroff
+      loop: "{{ vms | selectattr('method', 'equalto', 'iso') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Render cloud-init user-data (cloud-image VMs)
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ item.name }}-user-data"
+        mode: "0600"
+        content: |
+          #cloud-config
+          users:
+            - name: {{ admin_user }}
+              groups: [sudo]
+              shell: /bin/bash
+              sudo: ALL=(ALL) NOPASSWD:ALL
+              lock_passwd: false
+              passwd: "{{ admin_pass_hash }}"
+              ssh_authorized_keys:
+                - {{ lookup('file', ssh_pubkey_file) | trim }}
+          ssh_pwauth: true
+          package_update: true
+          packages:
+            - qemu-guest-agent
+          runcmd:
+            - systemctl enable --now qemu-guest-agent
+      loop: "{{ vms | selectattr('method', 'equalto', 'cloud') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Render network-config (cloud-image VMs)
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ item.name }}-network-config"
+        mode: "0644"
+        content: |
+          version: 2
+          ethernets:
+            nic0:
+              match:
+                macaddress: "52:54:00:6b:00:{{ '%02x' % item.id }}"
+              set-name: eth0
+              addresses:
+                - "{{ lan_net }}.{{ item.id }}/{{ lan_prefix }}"
+              routes:
+                - to: default
+                  via: "{{ lan_gateway }}"
+              nameservers:
+                addresses: {{ dns_servers | to_json }}
+      loop: "{{ vms | selectattr('method', 'equalto', 'cloud') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # ---- seed images (label "cidata"; delete one to force a rebuild)
+    - name: Build seed ISO (ISO VMs)
+      ansible.builtin.command:
+        cmd: >-
+          cloud-localds {{ seed_dir }}/{{ item.name }}-seed.iso
+          {{ seed_dir }}/{{ item.name }}-user-data
+          {{ seed_dir }}/{{ item.name }}-meta-data
+        creates: "{{ seed_dir }}/{{ item.name }}-seed.iso"
+      loop: "{{ vms | selectattr('method', 'equalto', 'iso') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Build seed ISO (cloud-image VMs)
+      ansible.builtin.command:
+        cmd: >-
+          cloud-localds --network-config {{ seed_dir }}/{{ item.name }}-network-config
+          {{ seed_dir }}/{{ item.name }}-seed.iso
+          {{ seed_dir }}/{{ item.name }}-user-data
+          {{ seed_dir }}/{{ item.name }}-meta-data
+        creates: "{{ seed_dir }}/{{ item.name }}-seed.iso"
+      loop: "{{ vms | selectattr('method', 'equalto', 'cloud') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # ---- disks
+    - name: Create the empty thin disk for the ISO VM
+      ansible.builtin.command:
+        cmd: "qemu-img create -f qcow2 {{ base_dir }}/images/{{ item.name }}.qcow2 {{ item.disk }}G"
+        creates: "{{ base_dir }}/images/{{ item.name }}.qcow2"
+      loop: "{{ vms | selectattr('method', 'equalto', 'iso') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create the disk for the cloud VM, layered on the base image
+      ansible.builtin.command:
+        cmd: >-
+          qemu-img create -f qcow2 -F qcow2 -b {{ base_image }}
+          {{ base_dir }}/images/{{ item.name }}.qcow2 {{ item.disk }}G
+        creates: "{{ base_dir }}/images/{{ item.name }}.qcow2"
+      loop: "{{ vms | selectattr('method', 'equalto', 'cloud') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # ---- cloud-image VM: define and start (skips if it exists)
+    - name: Define and start the cloud-image VM
+      ansible.builtin.shell: |
+        virsh dominfo {{ item.name }} >/dev/null 2>&1 && exit 0
+        virt-install \
+          --name {{ item.name }} \
+          --memory {{ item.ram }} --vcpus {{ item.vcpu }} \
+          --cpu host-passthrough \
+          --osinfo {{ cloud_os_variant }} \
+          --import \
+          --disk path={{ base_dir }}/images/{{ item.name }}.qcow2,format=qcow2,bus=virtio \
+          --disk path={{ seed_dir }}/{{ item.name }}-seed.iso,device=cdrom \
+          --network network={{ libvirt_network }},model=virtio,mac=52:54:00:6b:00:{{ '%02x' % item.id }} \
+          --channel unix,target.type=virtio,name=org.qemu.guest_agent.0 \
+          --graphics none \
+          --autostart \
+          --noautoconsole
+      args:
+        executable: /bin/bash
+      register: cloud_vm
+      changed_when: "'Domain creation completed' in (cloud_vm.stdout ~ cloud_vm.stderr)"
+      loop: "{{ vms | selectattr('method', 'equalto', 'cloud') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # ---- ISO VM: install unattended, wait for power-off, eject media, boot from disk
+    - name: Install the ISO VM (autoinstall), wait for it to finish, then boot it
+      ansible.builtin.shell: |
+        set -euo pipefail
+        virsh dominfo {{ item.name }} >/dev/null 2>&1 && exit 0
+        virt-install \
+          --name {{ item.name }} \
+          --memory {{ item.ram }} --vcpus {{ item.vcpu }} \
+          --cpu host-passthrough \
+          --disk path={{ base_dir }}/images/{{ item.name }}.qcow2,format=qcow2,bus=virtio \
+          --disk path={{ seed_dir }}/{{ item.name }}-seed.iso,device=cdrom \
+          --location {{ iso_path }},kernel=casper/vmlinuz,initrd=casper/initrd \
+          --network network={{ libvirt_network }},model=virtio,mac=52:54:00:6b:00:{{ '%02x' % item.id }} \
+          --channel unix,target.type=virtio,name=org.qemu.guest_agent.0 \
+          --osinfo detect=on,require=off \
+          --graphics none \
+          --extra-args "autoinstall console=ttyS0,115200n8" \
+          --autostart \
+          --noautoconsole
+        for _ in $(seq 1 240); do
+          [ "$(virsh domstate {{ item.name }})" = "shut off" ] && break
+          sleep 10
+        done
+        [ "$(virsh domstate {{ item.name }})" = "shut off" ] || { echo "Install timed out. Check: virsh console {{ item.name }}" >&2; exit 1; }
+        virsh domblklist {{ item.name }} --details | awk '$2=="cdrom"{print $3}' | while read -r t; do
+          virsh change-media {{ item.name }} "$t" --eject --config || true
+        done
+        virsh start {{ item.name }}
+        echo INSTALLED
+      args:
+        executable: /bin/bash
+      async: 2700
+      poll: 20
+      register: iso_vm
+      changed_when: "'INSTALLED' in iso_vm.stdout"
+      loop: "{{ vms | selectattr('method', 'equalto', 'iso') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Show where to connect
+      ansible.builtin.debug:
+        msg: "{{ vms | map(attribute='name') | zip(vms | map(attribute='id') | map('string')) | map('join', ' -> ssh user@' ~ lan_net ~ '.') | list }}"
+
+    # --------------------------------------------------------------- destroy
+    - name: Destroy the VMs, disks and seeds (only with --tags destroy)
+      ansible.builtin.shell: |
+        virsh destroy {{ item.name }} 2>/dev/null || true
+        virsh undefine --nvram {{ item.name }} 2>/dev/null || virsh undefine {{ item.name }} 2>/dev/null || true
+        rm -f {{ base_dir }}/images/{{ item.name }}.qcow2 \
+              {{ seed_dir }}/{{ item.name }}-seed.iso
+      args:
+        executable: /bin/bash
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags: [destroy, never]

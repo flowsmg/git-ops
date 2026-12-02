@@ -1,0 +1,27 @@
+---
+# Playbook to update Ubuntu cloud/ISO VMs
+#
+#   ansible-playbook -i inventories/hosts update_vms.yml -u user                      # group ubuntu_vms
+#   ansible-playbook -i 10.47.6.150, update_vms.yml -u user -e target=all             # one IP, no inventory
+
+- name: Update and upgrade Ubuntu VMs
+  hosts: all
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Wait for cloud-init to finish (it can hold the apt lock)
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+      failed_when: false
+
+    - name: apt update and upgrade
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: safe
+        lock_timeout: 300
+
+    - name: Reboot and wait for the VM to come back
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+      when: do_reboot | default(true) | bool

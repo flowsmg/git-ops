@@ -1,0 +1,79 @@
+---
+# Install Docker Engine on Debian from Docker apt repo
+
+- name: Install Docker Engine (Debian)
+  hosts: all
+  become: false
+
+  tasks:
+    - name: apt update and install ca-certificates, curl
+      become: true
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+        update_cache: true
+
+    - name: Create /etc/apt/keyrings
+      become: true
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Docker's GPG key
+      become: true
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/debian/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "a+r"
+
+    - name: Get dpkg architecture
+      ansible.builtin.command: dpkg --print-architecture
+      register: dpkg_arch
+      changed_when: false
+
+    - name: Add the Docker apt source
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/docker.sources
+        mode: "0644"
+        content: |
+          Types: deb
+          URIs: https://download.docker.com/linux/debian
+          Suites: {{ ansible_facts['distribution_release'] }}
+          Components: stable
+          Architectures: {{ dpkg_arch.stdout }}
+          Signed-By: /etc/apt/keyrings/docker.asc
+
+    - name: apt update and install Docker
+      become: true
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        update_cache: true
+
+    - name: Add the user to the docker group
+      become: true
+      ansible.builtin.user:
+        name: "{{ ansible_facts['user_id'] }}"
+        groups: docker
+        append: true
+
+    - name: Reconnect so the new group applies
+      ansible.builtin.meta: reset_connection
+
+    - name: Run docker as the user (no sudo)
+      ansible.builtin.command: docker run --rm hello-world
+      register: hello
+      changed_when: false
+
+    - name: Show result
+      ansible.builtin.debug:
+        msg:
+          - "{{ ansible_facts['user_id'] }} can run docker without sudo:"
+          - "{{ hello.stdout_lines[1] | default(hello.stdout) }}"

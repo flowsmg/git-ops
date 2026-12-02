@@ -1,0 +1,225 @@
+---
+# k8s-provision.yml - mass-provision Ubuntu cloud-image VMs on the baremetal KVM host.
+# This does not install Kubernetes components, just a simple host setup
+#
+#   ansible-playbook k8s-provision.yml                  # create (skips VMs that already exist)
+#   ansible-playbook k8s-provision.yml --tags destroy   # delete every VM in the list + its disks/seed
+
+- name: Provision Kubernetes lab VMs from the Ubuntu cloud image
+  hosts: all
+  gather_facts: false
+  environment:
+    LIBVIRT_DEFAULT_URI: "{{ libvirt_uri }}"
+
+  vars:
+    libvirt_uri: qemu:///system
+    libvirt_network: default
+    base_dir: /srv/share/libvirt
+    base_url: https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+    base_image: "{{ base_dir }}/images/noble-server-cloudimg-amd64.img"
+    seed_dir: "{{ base_dir }}/cloud-init"
+    os_variant: ubuntu24.04
+
+    admin_user: user
+    admin_pass_hash: "ADMIN-PASS-HASH"
+    ssh_pubkey_file: "{{ lookup('env', 'HOME') }}/.ssh/id_ed25519.pub"
+
+    lan_net: "10.47.6"
+    lan_prefix: 24
+    lan_gateway: "10.47.6.1"
+    dns_servers: ["10.47.6.1"]
+
+    # ram is in MiB, disk in GiB (thin-provisioned qcow2).
+    # data_disk (GiB) adds a second, unformatted disk (vdb) for Ceph OSDs.
+    vms:
+      - { name: k8s-load-balancer,  id: 140, vcpu: 1, ram: 1024,  disk: 20 }
+      - { name: k8s-control-plane1, id: 141, vcpu: 4, ram: 8192,  disk: 40 }
+      - { name: k8s-control-plane2, id: 142, vcpu: 4, ram: 8192,  disk: 40 }
+      - { name: k8s-control-plane3, id: 143, vcpu: 4, ram: 8192,  disk: 40 }
+      - { name: k8s-worker1,        id: 144, vcpu: 8, ram: 18432, disk: 80, data_disk: 100 }
+      - { name: k8s-worker2,        id: 145, vcpu: 8, ram: 18432, disk: 80, data_disk: 100 }
+      - { name: k8s-worker3,        id: 146, vcpu: 8, ram: 18432, disk: 80, data_disk: 100 }
+
+  tasks:
+    # ---------------------------------------------------------------- create
+    - name: Check required tools are installed
+      ansible.builtin.command: "which {{ item }}"
+      loop: [virsh, virt-install, qemu-img, cloud-localds]
+      changed_when: false
+
+    - name: Check the SSH public key exists
+      ansible.builtin.stat:
+        path: "{{ ssh_pubkey_file }}"
+      register: pubkey
+      delegate_to: localhost
+
+    - name: Stop if placeholders are still in place
+      ansible.builtin.assert:
+        that:
+          - admin_pass_hash != 'PASTE_HASH_HERE'
+          - pubkey.stat.exists
+          - vms | map(attribute='id') | select('none') | list | length == 0
+        fail_msg: "Set admin_pass_hash, give every VM an id, and make sure {{ ssh_pubkey_file }} exists."
+
+    - name: Create directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ base_dir }}/images"
+        - "{{ seed_dir }}"
+
+    - name: Download the Ubuntu cloud image (skipped if already present)
+      ansible.builtin.get_url:
+        url: "{{ base_url }}"
+        dest: "{{ base_image }}"
+        mode: "0644"
+
+    - name: Render user-data
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ item.name }}-user-data"
+        mode: "0600"
+        content: |
+          #cloud-config
+          users:
+            - name: {{ admin_user }}
+              groups: [sudo]
+              shell: /bin/bash
+              sudo: ALL=(ALL) NOPASSWD:ALL
+              lock_passwd: false
+              passwd: "{{ admin_pass_hash }}"
+              ssh_authorized_keys:
+                - {{ lookup('file', ssh_pubkey_file) | trim }}
+          ssh_pwauth: true
+          package_update: true
+          packages:
+            - qemu-guest-agent
+          write_files:
+            - path: /etc/modules-load.d/k8s.conf
+              content: |
+                overlay
+                br_netfilter
+            - path: /etc/sysctl.d/99-k8s.conf
+              content: |
+                net.ipv4.ip_forward = 1
+                net.bridge.bridge-nf-call-iptables = 1
+                net.bridge.bridge-nf-call-ip6tables = 1
+          runcmd:
+            - modprobe overlay
+            - modprobe br_netfilter
+            - sysctl --system
+            - systemctl enable --now qemu-guest-agent
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Render meta-data
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ item.name }}-meta-data"
+        mode: "0644"
+        content: |
+          instance-id: {{ item.name }}
+          local-hostname: {{ item.name }}
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Render network-config (static IP, matched by MAC)
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ item.name }}-network-config"
+        mode: "0644"
+        content: |
+          version: 2
+          ethernets:
+            nic0:
+              match:
+                macaddress: "52:54:00:6b:00:{{ '%02x' % item.id }}"
+              set-name: eth0
+              addresses:
+                - "{{ lan_net }}.{{ item.id }}/{{ lan_prefix }}"
+              routes:
+                - to: default
+                  via: "{{ lan_gateway }}"
+              nameservers:
+                addresses: {{ dns_servers | to_json }}
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Build cidata seed ISOs (delete a seed to force a rebuild)
+      ansible.builtin.command:
+        cmd: >-
+          cloud-localds --network-config {{ seed_dir }}/{{ item.name }}-network-config
+          {{ seed_dir }}/{{ item.name }}-seed.iso
+          {{ seed_dir }}/{{ item.name }}-user-data
+          {{ seed_dir }}/{{ item.name }}-meta-data
+        creates: "{{ seed_dir }}/{{ item.name }}-seed.iso"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create per-VM OS disks layered on the base image
+      ansible.builtin.command:
+        cmd: >-
+          qemu-img create -f qcow2 -F qcow2 -b {{ base_image }}
+          {{ base_dir }}/images/{{ item.name }}.qcow2 {{ item.disk }}G
+        creates: "{{ base_dir }}/images/{{ item.name }}.qcow2"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create empty data disks for Ceph OSDs
+      ansible.builtin.command:
+        cmd: >-
+          qemu-img create -f qcow2
+          {{ base_dir }}/images/{{ item.name }}-data.qcow2 {{ item.data_disk }}G
+        creates: "{{ base_dir }}/images/{{ item.name }}-data.qcow2"
+      loop: "{{ vms | selectattr('data_disk', 'defined') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Define and start the VMs (skips ones that already exist)
+      ansible.builtin.shell: |
+        virsh dominfo {{ item.name }} >/dev/null 2>&1 && exit 0
+        EXTRA="{% if item.data_disk is defined %}--disk path={{ base_dir }}/images/{{ item.name }}-data.qcow2,format=qcow2,bus=virtio,serial=ceph-{{ item.name }}{% endif %}"
+        virt-install \
+          --name {{ item.name }} \
+          --memory {{ item.ram }} --vcpus {{ item.vcpu }} \
+          --cpu host-passthrough \
+          --osinfo {{ os_variant }} \
+          --import \
+          --disk path={{ base_dir }}/images/{{ item.name }}.qcow2,format=qcow2,bus=virtio \
+          --disk path={{ seed_dir }}/{{ item.name }}-seed.iso,device=cdrom \
+          $EXTRA \
+          --network network={{ libvirt_network }},model=virtio,mac=52:54:00:6b:00:{{ '%02x' % item.id }} \
+          --channel unix,target.type=virtio,name=org.qemu.guest_agent.0 \
+          --graphics none \
+          --autostart \
+          --noautoconsole
+      args:
+        executable: /bin/bash
+      register: vi
+      changed_when: "'Domain creation completed' in (vi.stdout ~ vi.stderr)"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Show the node addresses
+      ansible.builtin.debug:
+        msg: "{{ vms | map(attribute='name') | zip(vms | map(attribute='id') | map('string')) | map('join', ' -> ' ~ lan_net ~ '.') | list }}"
+
+    # --------------------------------------------------------------- destroy
+    - name: Destroy VMs, disks and seeds (only with --tags destroy)
+      ansible.builtin.shell: |
+        virsh destroy {{ item.name }} 2>/dev/null || true
+        virsh undefine --nvram {{ item.name }} 2>/dev/null || virsh undefine {{ item.name }} 2>/dev/null || true
+        rm -f {{ base_dir }}/images/{{ item.name }}.qcow2 \
+              {{ base_dir }}/images/{{ item.name }}-data.qcow2 \
+              {{ seed_dir }}/{{ item.name }}-seed.iso
+      args:
+        executable: /bin/bash
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags: [destroy, never]

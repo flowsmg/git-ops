@@ -1,0 +1,89 @@
+---
+# Install Go from go.dev 
+#   ansible-playbook -i 10.47.6.160, -u user go-install.yml
+
+- name: Install Go
+  hosts: all
+  become: false
+  gather_facts: false
+
+  vars:
+    go_version: "1.27.4"
+    go_tarball: "go{{ go_version }}.linux-amd64.tar.gz"
+    go_url: "https://go.dev/dl/{{ go_tarball }}"
+
+  tasks:
+    - name: Download the Go archive with wget
+      ansible.builtin.command:
+        cmd: "wget -nv -O {{ go_tarball }} {{ go_url }}"
+        chdir: /tmp
+      register: step_download
+
+    - name: Show download result
+      ansible.builtin.debug:
+        msg:
+          - "$ wget {{ go_url }}"
+          - "rc={{ step_download.rc }}"
+          - "{{ step_download.stdout_lines + step_download.stderr_lines }}"
+
+    - name: "Step 1: Remove any previous Go and extract a fresh tree into /usr/local (sudo)"
+      become: true
+      ansible.builtin.shell:
+        cmd: "rm -rf /usr/local/go && tar -C /usr/local -xzf {{ go_tarball }}"
+        chdir: /tmp
+      register: step_1
+
+    - name: Show step 1 result
+      ansible.builtin.debug:
+        msg:
+          - "$ sudo sh -c 'rm -rf /usr/local/go && tar -C /usr/local -xzf {{ go_tarball }}'"
+          - "rc={{ step_1.rc }}"
+          - "{{ step_1.stdout_lines + step_1.stderr_lines }}"
+
+    - name: "Step 2: Add /usr/local/go/bin to PATH in /etc/profile (sudo)"
+      become: true
+      ansible.builtin.lineinfile:
+        path: /etc/profile
+        line: "export PATH=$PATH:/usr/local/go/bin"
+
+    - name: "Step 3: Add $HOME/go/bin to PATH in ~/.profile"
+      ansible.builtin.lineinfile:
+        path: ~/.profile
+        line: 'export PATH="$PATH:$(go env GOPATH)/bin"'
+        create: true
+        mode: "0644"
+
+    - name: Check the PATH lines
+      ansible.builtin.shell: |
+        grep -n 'go/bin' /etc/profile
+        grep -n 'GOPATH' ~/.profile
+      register: step_path
+      changed_when: false
+
+    - name: Show steps 2-3 result
+      ansible.builtin.debug:
+        msg:
+          - "$ grep -n 'go/bin' /etc/profile ; grep -n 'GOPATH' ~/.profile"
+          - "{{ step_path.stdout_lines }}"
+
+    - name: "Steps 4-5: Open a fresh login shell and run go version"
+      ansible.builtin.command: bash -lc 'whoami; go version; go env GOPATH'
+      register: step_verify
+      changed_when: false
+
+    - name: Show go version
+      ansible.builtin.debug:
+        msg:
+          - "$ go version   (as {{ step_verify.stdout_lines[0] }})"
+          - "{{ step_verify.stdout_lines[1:] }}"
+
+    - name: "Step 6: Confirm the installed version matches"
+      ansible.builtin.assert:
+        that: "'go' ~ go_version in step_verify.stdout"
+        success_msg: "Go {{ go_version }} installed correctly."
+        fail_msg: "Expected go{{ go_version }}, got: {{ step_verify.stdout }}"
+
+    - name: Remove the downloaded archive
+      ansible.builtin.file:
+        path: "/tmp/{{ go_tarball }}"
+        state: absent

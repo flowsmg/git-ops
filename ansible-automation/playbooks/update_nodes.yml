@@ -1,0 +1,29 @@
+---
+# update-nodes.yml - apt update + upgrade, then reboot, on k8s nodes.
+# Cluster has Kubernetes tooling marked on "hold" in apt so this will not introduce a breaking change
+#
+#   ansible-playbook -i inventories/hosts update-nodes.yml -u user
+#
+# "serial: 1" does one node at a time, so control-plane/etcd quorum survives
+#
+- name: Update, upgrade and reboot the Kubernetes nodes
+  hosts: all
+  become: true
+  serial: 1
+  max_fail_percentage: 0
+  gather_facts: false
+
+  tasks:
+    - name: Wait for first-boot cloud-init to finish (it holds the apt lock)
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+
+    - name: apt update and upgrade
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: safe
+        lock_timeout: 300
+
+    - name: Reboot and wait for the node to come back
+      ansible.builtin.reboot:
+        reboot_timeout: 300

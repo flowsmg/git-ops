@@ -1,0 +1,135 @@
+---
+# debian-vm.yml - Debian 13 VM from the netinst ISO
+#   ansible-playbook -i 10.47.6.130, -u user -e "name=devbox ip=170 ram=4096 vcpu=4 disk=40" debian-vm.yml
+#   ansible-playbook -i 10.47.6.130, -u user debian-vm.yml -e name=devbox -e ip=160 --tags destroy
+
+- name: Install a Debian VM from the netinst ISO
+  hosts: all
+  gather_facts: false
+  environment:
+    LIBVIRT_DEFAULT_URI: qemu:///system
+
+  vars:
+    ram: 2048
+    vcpu: 2
+    disk: 20
+
+    admin_user: user
+    admin_pass_hash: "ADMIN-PASS-HASH"
+    ssh_pubkey_file: "{{ lookup('env', 'HOME') }}/.ssh/id_ed25519.pub"
+    timezone: America/New_York
+
+    lan_net: "10.47.6"
+    lan_gateway: "10.47.6.1"
+
+    base_dir: /srv/share/libvirt
+    seed_dir: "{{ base_dir }}/cloud-init"
+    iso_name: debian-13.8.0-amd64-netinst.iso
+    iso_url: "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/{{ iso_name }}"
+    iso_path: "{{ base_dir }}/images/{{ iso_name }}"
+
+    vm_ip: "{{ lan_net }}.{{ ip }}"
+    vm_mac: "52:54:00:6b:00:{{ '%02x' % (ip | int) }}"
+    vm_disk: "{{ base_dir }}/images/{{ name }}.qcow2"
+    vm_preseed: "{{ seed_dir }}/{{ name }}-preseed.cfg"
+
+  tasks:
+    - name: Download the Debian netinst ISO (skipped if already present)
+      ansible.builtin.get_url:
+        url: "{{ iso_url }}"
+        dest: "{{ iso_path }}"
+        mode: "0644"
+
+    - name: Render the preseed file
+      ansible.builtin.copy:
+        dest: "{{ vm_preseed }}"
+        mode: "0600"
+        content: |
+          d-i debian-installer/locale string en_US.UTF-8
+          d-i keyboard-configuration/xkb-keymap select us
+          d-i netcfg/choose_interface select auto
+          d-i netcfg/disable_autoconfig boolean true
+          d-i netcfg/get_ipaddress string {{ vm_ip }}
+          d-i netcfg/get_netmask string 255.255.255.0
+          d-i netcfg/get_gateway string {{ lan_gateway }}
+          d-i netcfg/get_nameservers string {{ lan_gateway }}
+          d-i netcfg/confirm_static boolean true
+          d-i netcfg/get_hostname string {{ name }}
+          d-i netcfg/get_domain string lan
+          d-i netcfg/hostname string {{ name }}
+          d-i mirror/country string manual
+          d-i mirror/http/hostname string deb.debian.org
+          d-i mirror/http/directory string /debian
+          d-i mirror/http/proxy string
+          d-i passwd/root-login boolean false
+          d-i passwd/user-fullname string {{ admin_user }}
+          d-i passwd/username string {{ admin_user }}
+          d-i passwd/user-password-crypted password {{ admin_pass_hash }}
+          d-i time/zone string {{ timezone }}
+          d-i clock-setup/utc boolean true
+          d-i clock-setup/ntp boolean true
+          d-i partman-auto/disk string /dev/vda
+          d-i partman-auto/method string regular
+          d-i partman-auto/choose_recipe select atomic
+          d-i partman-partitioning/confirm_write_new_label boolean true
+          d-i partman/choose_partition select finish
+          d-i partman/confirm boolean true
+          d-i partman/confirm_nooverwrite boolean true
+          d-i apt-setup/cdrom/set-first boolean false
+          tasksel tasksel/first multiselect standard, ssh-server
+          d-i pkgsel/include string sudo qemu-guest-agent curl wget
+          d-i pkgsel/upgrade select full-upgrade
+          popularity-contest popularity-contest/participate boolean false
+          d-i grub-installer/only_debian boolean true
+          d-i grub-installer/bootdev string /dev/vda
+
+          d-i preseed/late_command string in-target sh -c 'echo "{{ admin_user }} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-{{ admin_user }}; chmod 440 /etc/sudoers.d/90-{{ admin_user }}; mkdir -p /home/{{ admin_user }}/.ssh; echo "{{ lookup('file', ssh_pubkey_file) | trim }}" > /home/{{ admin_user }}/.ssh/authorized_keys; chown -R {{ admin_user }}:{{ admin_user }} /home/{{ admin_user }}/.ssh; chmod 700 /home/{{ admin_user }}/.ssh; chmod 600 /home/{{ admin_user }}/.ssh/authorized_keys'
+
+          d-i finish-install/reboot_in_progress note
+          d-i debian-installer/exit/poweroff boolean true
+
+    - name: Install unattended (5-15 min); virt-install boots it from disk when done
+      ansible.builtin.shell: |
+        set -e
+        virsh dominfo {{ name }} >/dev/null 2>&1 && exit 0
+        virt-install \
+          --name {{ name }} \
+          --memory {{ ram }} --vcpus {{ vcpu }} \
+          --cpu host-model \
+          --osinfo debian13 \
+          --location {{ iso_path }},kernel=install.amd/vmlinuz,initrd=install.amd/initrd.gz \
+          --initrd-inject {{ vm_preseed }} \
+          --extra-args "auto=true priority=critical preseed/file=/{{ name }}-preseed.cfg console=ttyS0,115200n8 --- console=ttyS0,115200n8" \
+          --disk path={{ vm_disk }},size={{ disk }},format=qcow2,bus=virtio \
+          --network bridge=br0,model=virtio,mac={{ vm_mac }} \
+          --channel unix,target.type=virtio,name=org.qemu.guest_agent.0 \
+          --graphics none \
+          --autostart \
+          --noautoconsole \
+          --wait 40
+        echo INSTALLED
+      args:
+        executable: /bin/bash
+      async: 2700
+      poll: 20
+      register: install
+      changed_when: "'INSTALLED' in install.stdout"
+
+    - name: Wait for SSH
+      ansible.builtin.wait_for:
+        host: "{{ vm_ip }}"
+        port: 22
+        timeout: 300
+
+    - name: Show where to connect
+      ansible.builtin.debug:
+        msg: "ssh {{ admin_user }}@{{ vm_ip }}   ({{ vcpu }} vCPU, {{ ram }} MiB RAM, {{ disk }} GiB disk)"
+
+    - name: Destroy the VM, its disk and preseed (only with --tags destroy)
+      ansible.builtin.shell: |
+        virsh destroy {{ name }} 2>/dev/null || true
+        virsh undefine {{ name }} 2>/dev/null || true
+        rm -f {{ vm_disk }} {{ vm_preseed }}
+      args:
+        executable: /bin/bash
+      tags: [destroy, never]

@@ -1,0 +1,180 @@
+---
+# Create Ubuntu 26.04 VM from the cloud image (cloud-init). Boots in about one minute
+#   export ADMIN_PASS_HASH="$(mkpasswd -m sha-512)" to set Admin pass
+#   ansible-playbook -i 10.47.6.130, -u user dev-vm-cloud.yml
+#   ansible-playbook -i 10.47.6.130, -u user dev-vm-cloud.yml --tags destroy
+#
+- name: Create an Ubuntu dev VM from the cloud image
+  hosts: all
+  gather_facts: false
+  environment:
+    LIBVIRT_DEFAULT_URI: qemu:///system
+
+  vars:
+    # --- VM size: edit these
+    vm_name: dev-vm
+    vm_id: 160            # last octet of the IP, also used in the MAC
+    vcpu: 4
+    ram_mb: 8192
+    disk_gb: 60
+
+    # --- login
+    admin_user: user
+    admin_pass_hash: "{{ lookup('env', 'ADMIN_PASS_HASH') }}"
+    ssh_pubkey_file: "{{ lookup('env', 'HOME') }}/.ssh/id_ed25519.pub"
+
+    # --- network
+    lan_net: "10.47.6"
+    lan_prefix: 24
+    lan_gateway: "10.47.6.1"
+    dns_servers: ["10.47.6.1"]
+    libvirt_network: default
+
+    # --- image and paths on the hypervisor
+    base_url: https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img
+    base_dir: /srv/share/libvirt
+    base_image: "{{ base_dir }}/images/resolute-server-cloudimg-amd64.img"
+    seed_dir: "{{ base_dir }}/cloud-init"
+
+    vm_ip: "{{ lan_net }}.{{ vm_id }}"
+    vm_mac: "52:54:00:6b:00:{{ '%02x' % (vm_id | int) }}"
+    vm_disk: "{{ base_dir }}/images/{{ vm_name }}.qcow2"
+    vm_seed: "{{ seed_dir }}/{{ vm_name }}-seed.iso"
+
+  tasks:
+    - name: Check the SSH public key exists
+      ansible.builtin.stat:
+        path: "{{ ssh_pubkey_file }}"
+      register: pubkey
+      delegate_to: localhost
+
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - admin_pass_hash | length > 0
+          - pubkey.stat.exists
+        fail_msg: "Export ADMIN_PASS_HASH, or missing {{ ssh_pubkey_file }} (controller)."
+
+    - name: Check required tools are installed
+      ansible.builtin.command: "which {{ item }}"
+      loop: [virsh, virt-install, qemu-img, cloud-localds]
+      changed_when: false
+
+    - name: Create directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ base_dir }}/images"
+        - "{{ seed_dir }}"
+
+    - name: Download the Ubuntu cloud image
+      ansible.builtin.get_url:
+        url: "{{ base_url }}"
+        dest: "{{ base_image }}"
+        mode: "0644"
+
+    - name: Render meta-data
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ vm_name }}-meta-data"
+        mode: "0644"
+        content: |
+          instance-id: {{ vm_name }}
+          local-hostname: {{ vm_name }}
+
+    - name: Render user-data
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ vm_name }}-user-data"
+        mode: "0600"
+        content: |
+          #cloud-config
+          users:
+            - name: {{ admin_user }}
+              groups: [sudo]
+              shell: /bin/bash
+              sudo: ALL=(ALL) NOPASSWD:ALL
+              lock_passwd: false
+              passwd: "{{ admin_pass_hash }}"
+              ssh_authorized_keys:
+                - {{ lookup('file', ssh_pubkey_file) | trim }}
+          ssh_pwauth: true
+          package_update: true
+          packages:
+            - qemu-guest-agent
+            - wget
+          runcmd:
+            - systemctl enable --now qemu-guest-agent
+
+    - name: Render network-config
+      ansible.builtin.copy:
+        dest: "{{ seed_dir }}/{{ vm_name }}-network-config"
+        mode: "0644"
+        content: |
+          version: 2
+          ethernets:
+            nic0:
+              match:
+                macaddress: "{{ vm_mac }}"
+              set-name: eth0
+              addresses:
+                - "{{ vm_ip }}/{{ lan_prefix }}"
+              routes:
+                - to: default
+                  via: "{{ lan_gateway }}"
+              nameservers:
+                addresses: {{ dns_servers | to_json }}
+
+    - name: Build the seed ISO
+      ansible.builtin.command:
+        cmd: >-
+          cloud-localds --network-config {{ seed_dir }}/{{ vm_name }}-network-config
+          {{ vm_seed }}
+          {{ seed_dir }}/{{ vm_name }}-user-data
+          {{ seed_dir }}/{{ vm_name }}-meta-data
+        creates: "{{ vm_seed }}"
+
+    - name: Create the disk backed by the cloud image
+      ansible.builtin.command:
+        cmd: "qemu-img create -f qcow2 -F qcow2 -b {{ base_image }} {{ vm_disk }} {{ disk_gb }}G"
+        creates: "{{ vm_disk }}"
+
+    - name: Define and start the VM
+      ansible.builtin.shell: |
+        virsh dominfo {{ vm_name }} >/dev/null 2>&1 && exit 0
+        virt-install \
+          --name {{ vm_name }} \
+          --memory {{ ram_mb }} --vcpus {{ vcpu }} \
+          --cpu host-passthrough \
+          --osinfo detect=on,require=off \
+          --import \
+          --disk path={{ vm_disk }},format=qcow2,bus=virtio \
+          --disk path={{ vm_seed }},device=cdrom \
+          --network network={{ libvirt_network }},model=virtio,mac={{ vm_mac }} \
+          --channel unix,target.type=virtio,name=org.qemu.guest_agent.0 \
+          --graphics none \
+          --autostart \
+          --noautoconsole
+      args:
+        executable: /bin/bash
+      register: vi
+      changed_when: "'Domain creation completed' in (vi.stdout ~ vi.stderr)"
+
+    - name: Wait for SSH on the new VM
+      ansible.builtin.wait_for:
+        host: "{{ vm_ip }}"
+        port: 22
+        timeout: 600
+
+    - name: Show where to connect
+      ansible.builtin.debug:
+        msg: "ssh {{ admin_user }}@{{ vm_ip }}  (cloud-init may still be installing packages for a minute)"
+
+    - name: Destroy the VM, disk and seed
+      ansible.builtin.shell: |
+        virsh destroy {{ vm_name }} 2>/dev/null || true
+        virsh undefine --nvram {{ vm_name }} 2>/dev/null || virsh undefine {{ vm_name }} 2>/dev/null || true
+        rm -f {{ vm_disk }} {{ vm_seed }}
+      args:
+        executable: /bin/bash
+      tags: [destroy, never]
